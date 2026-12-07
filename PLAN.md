@@ -1,10 +1,72 @@
-# yt_downloader_server — 개발 계획서 (v2)
+# yt_downloader_server — 개발 계획서 (v3)
+
+## v3: 요약 세션 전달 (2026-11-11, 현재 적용 기준)
+
+사용자 요청에 따라 **요약 요청을 ChatGPT/Claude 웹 세션에 넘기는 것까지** 처리한다. Telegram으로 요약 본문을 회수하지 않는다. 아래 v2의 결과 수집·Markdown 저장·완료 대기·완료본 캐시·CLI 백엔드 계획은 이 변경으로 대체하며, 이력으로만 보존한다.
+
+### 동작
+
+1. Telegram 링크 수신 → yt-dlp 자막 추출 및 30초 압축 → 프롬프트 생성.
+2. Chrome 확장이 작업 전용 탭에서 프롬프트를 입력하고 전송한다.
+3. 생성 표시, 새 답변 출현, 또는 새 대화 URL/사용자 메시지 + 비워진 입력창으로 **사이트의 요청 접수**를 확인한다. 버튼 클릭만으로 완료 처리하지 않는다. 실제 한국어 ChatGPT의 `보내기`/`중지` 버튼을 검증해 반영했다.
+4. `handed_off`를 보고하고 lease를 해제한다. Telegram 상태 메시지를 “ChatGPT에 요약 요청을 전달했습니다. 요약은 ChatGPT에서 진행됩니다.”로 수정한다. 가능한 경우 대화 링크도 포함한다.
+5. AI 응답 완료·텍스트 안정화를 기다리지 않으며, 답변 HTML/텍스트 수집과 Markdown 저장·첨부를 하지 않는다.
+6. 직전 작업 탭은 다음 작업이 배정되면 닫고 새 작업을 연다. 전달 후 사용자가 탭을 닫아도 오류·재시도로 처리하지 않는다. 일반 탭에는 관여하지 않는다.
+
+### 상태·프로토콜
+
+```text
+queued → transcribing → ready → assigned → handed_off
+                                   └── failed / canceled
+```
+
+- 완료 후 같은 링크를 다시 보내면 새 요약 세션을 만든다. 아직 전달 중인 같은 영상·사이트 요청만 합친다.
+- `X-Worker-Protocol: handoff-v1`을 보내는 확장만 새 작업을 배정받는다. 배정 응답은 `mode: handoff`를 포함한다.
+- `/api/jobs/{id}/result`의 성공 상태는 `handed_off`이며 대화 URL만 선택적으로 보낸다. `html`, `text`는 보내지 않는다.
+- 전달 확인과 늦은 보고는 멱등 처리한다. 전달 후 도착한 이전 확장의 오류는 작업을 재시도시키지 않는다.
+- 배정별 `X-Lease-Token`, loopback 바인드, `X-Worker-Token`, 로그인·검사 일시정지, 한도 쿨다운, 전달 전 한 번 재시도는 유지한다.
+- 추가 작업 간격의 기본값을 0초로 변경한다. 다음 요청은 AI 생성 완료와 무관하게 다음 30초 폴링에서 전달한다. 일일 상한과 선택적 quiet hours는 유지한다.
+- `CLAUDE_BACKEND=web`만 사용한다. 이전 `render.py`와 Claude CLI 코드는 현재 실행 경로에서 사용하지 않는다.
+
+### 적용 및 검증
+
+- 확장 버전 0.2.0. 자체 `activate.html`에서 `chrome.runtime.reload()`를 호출해 적용할 수 있다. MV3 재기동 시 현재 전달 작업·미보고 전달 확인·직전 작업 탭은 session storage로 복구한다.
+- 기존 DB를 백업하고, 실제 생성이 확인된 `generating` 작업만 완료로 이관한다. 클릭만 확인된 `sent` 작업을 성공으로 오인하지 않는다. 이번 실환경 진단에서 `보내기` 버튼을 찾지 못해 초안에 남은 요청들을 확인해 수정 후 재처리했다.
+- Python 74개, Node 확장 테스트 19개 통과. 답변 미수집·파일 미전송, 전달 즉시 대기열 해제, 다음 작업 시 이전 작업 탭만 닫기, 전달 후 수동 닫기, 구버전 배정 차단, 멱등 보고와 재시도를 검증했다.
+- 실행 절차와 실제 적용 현황은 [README.md](README.md), [deploy/SETUP_STATUS.md](deploy/SETUP_STATUS.md)에 기록한다.
+
+---
+
+## v2 계획과 구현 이력 (현재 요약 전달 정책은 위 v3 우선)
 
 > **목표**: 폰에서 YouTube 링크를 Telegram 봇에 공유하면 → 집의 **Mac mini**가 자막을 받아 → Mac mini의 **Chrome(로그인된 ChatGPT/Claude 웹)**에서 요약시키고 → 결과를 **Telegram**으로 받는다.
 >
 > - 작성: 2026-11-10 (v1의 "CLI 우선" 방향을 폐기하고 다시 씀)
 > - 기반 코드: [`second815/yt_downloader`](https://github.com/second815/yt_downloader) (Windows용 Chrome Extension + Native Host)
 > - 이 문서만 보고 Mac에서 개발을 시작할 수 있게 쓰는 것이 목표다. 기존 코드에서 가져올 부분은 §7에 정리했다.
+
+---
+
+## 구현 현황 (2026-11-10)
+
+이번 작업 시작 시 `config.py`, `db.py`, `youtube_url.py`와 기본 디렉터리만 작성돼 있었다.
+
+| 범위 | 현재 상태 |
+|---|---|
+| Python 파이프라인 | 자막 추출·30초 압축·프롬프트·SQLite·scheduler·worker API·CLI·Markdown 저장 구현 |
+| Telegram | 허용 목록, 전체 명령, 진행 메시지 수정, HTML 분할, 첨부, 전송 위치 저장 구현. 실제 봇 인증·본인 chat_id 설정·Telegram 모드 기동 완료 |
+| Chrome 확장 | ChatGPT/Claude, 작업 탭 claim, 안전한 입력, 완료 감지, heartbeat, 결과 재전송과 MV3 복구 구현 |
+| 운영 | 일시정지·쿨다운·한 번 재시도·lease·확장 생존 감시·속도 조절·일일 상한 구현 |
+| 배포 | Python 3.12 환경 구성, Firefox 설치, 전용 Chrome 실행, launchd 두 서비스 등록·실행 완료. 데몬 SIGTERM 후 자동 복구 확인 |
+| 선택 기능 | FALLBACK_SITE, 공식 Claude CLI 백엔드 구현. STT·긴 영상 분할·동기화·기존 확장 연동은 미구현 |
+| 자동 검증 | Python 68개, Node 확장 테스트 9개 통과. 실제 데몬 프로세스의 API·CLI 제어·중복 실행 차단·SIGTERM 종료도 검증 |
+| 실환경 검증 | 공개 영상과 사용자 멤버십 영상(Firefox 쿠키)의 자막·메타데이터 추출 성공. 작업 `005e02a0` 프롬프트 준비 완료. 확장 첫 연결·웹 요약·Telegram·재부팅/디스플레이 검증 대기 |
+
+원본 Windows 저장소는 로컬에 없고 GitHub 접근도 되지 않아 자막 코드는 이 계획서 기준으로 재구현했다. `sites.js`는 실계정에서 확정하기 전의 후보 셀렉터다. 자동 테스트는 외부 계정에 메시지를 보내지 않는다.
+
+프로토콜 보강: 배정 응답에 `lease_token`과 `timeout_seconds`를 추가했다. heartbeat/result는 `X-Lease-Token`도 보내며, 오래된 탭의 결과를 거부한다. 작업 중 `X-Worker-Busy: 1`로 next를 호출하면 새 배정 없이 생존 시각만 갱신한다. Telegram 없이 확인하는 실행 순서는 [README.md](README.md)를 따른다.
+
+설정 수행 결과는 [deploy/SETUP_STATUS.md](deploy/SETUP_STATUS.md)에 기록했다. 자막 언어의 정규식이 여러 자동 번역 파생본까지 선택해 HTTP 429가 나던 문제를 실환경에서 확인해, 메타데이터에서 원본/수동 자막을 먼저 고르고 한 트랙씩 받도록 보완했다.
 
 ---
 
@@ -292,13 +354,13 @@ video_id 형식은 `[A-Za-z0-9_-]{11}`이다.
 ## 8. Mac mini 환경 준비 체크리스트
 
 **설치**
-- [ ] Homebrew → `brew install python@3.12 node git`. node는 yt-dlp `--js-runtimes node`용이다.
-- [ ] Google Chrome, Firefox 설치. Firefox는 yt-dlp 멤버십 쿠키용이다. macOS의 Chrome 쿠키는 Keychain 승인 프롬프트가 떠서 무인 운영에 맞지 않는다.
-- [ ] 두 저장소 clone, `python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt`
-- [ ] `.env` 작성: `TELEGRAM_BOT_TOKEN`, `ALLOWED_CHAT_IDS`, `WORKER_TOKEN`, `DEFAULT_SITE`, `CHATGPT_START_URL`, `CLAUDE_START_URL`, 속도 조절 값들
+- [x] Homebrew → `brew install python@3.12 node git`. node는 yt-dlp `--js-runtimes node`용이다.
+- [x] Google Chrome, Firefox 설치. Firefox는 yt-dlp 멤버십 쿠키용이다. macOS의 Chrome 쿠키는 Keychain 승인 프롬프트가 떠서 무인 운영에 맞지 않는다.
+- [ ] 두 저장소 clone (서버 저장소와 Python 3.12 venv/requirements는 준비 완료. 원본 Windows 저장소 접근 불가)
+- [x] `.env` 작성: `TELEGRAM_BOT_TOKEN`, `ALLOWED_CHAT_IDS`, `WORKER_TOKEN`, `DEFAULT_SITE`, `CHATGPT_START_URL`, `CLAUDE_START_URL`, 속도 조절 값들
 
 **작업용 Chrome**
-- [ ] `deploy/start_chrome_worker.sh`: 아래 옵션으로 Chrome을 실행한다. 평소 쓰는 Chrome과 분리된 별도 인스턴스가 된다.
+- [x] `deploy/start_chrome_worker.sh`: 아래 옵션으로 Chrome을 실행한다. 평소 쓰는 Chrome과 분리된 별도 인스턴스가 된다.
   ```
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
     --user-data-dir="$HOME/Library/Application Support/ytsum-chrome" \
@@ -306,11 +368,11 @@ video_id 형식은 `[A-Za-z0-9_-]{11}`이다.
     --disable-renderer-backgrounding \
     --disable-backgrounding-occluded-windows
   ```
-- [ ] 이 프로필에서 chatgpt.com, claude.ai에 **직접 로그인**한다.
+- [x] 이 프로필에서 chatgpt.com, claude.ai에 **직접 로그인**한다 (사용자 완료 확인).
 - [ ] `chrome://extensions` → 개발자 모드 → **압축해제된 확장 프로그램 로드**로 `extension_worker/`를 올린다.
   - Chrome 137부터 정식 Chrome은 `--load-extension` 실행 옵션을 무시하므로 UI로 한 번 로드해야 한다. 로드한 확장은 프로필에 유지된다.
 - [ ] 확장 옵션에서 데몬 URL과 `WORKER_TOKEN`을 입력한다.
-- [ ] App Nap 끄기: `defaults write com.google.Chrome NSAppSleepDisabled -bool YES`
+- [x] App Nap 끄기: `defaults write com.google.Chrome NSAppSleepDisabled -bool YES`
 
 **macOS (무인 GUI 세션 유지)**
 - [ ] 시스템 설정 → 사용자 및 그룹 → **자동 로그인**
@@ -320,9 +382,9 @@ video_id 형식은 `[A-Za-z0-9_-]{11}`이다.
 - [ ] Tailscale + 화면 공유 켜기. 로그인 만료나 사람 확인 화면이 뜨면 폰이나 PC에서 직접 들어가 해결한다.
 
 **서비스화 (launchd LaunchAgent, `KeepAlive=true`)**
-- [ ] `com.second815.ytsum.daemon.plist`: `.venv/bin/python -m app.main`, 로그는 `data/logs/`
-- [ ] `com.second815.ytsum.chrome.plist`: `start_chrome_worker.sh`. Chrome이 업데이트나 크래시로 종료되면 재실행된다.
-- [ ] yt-dlp 매일 업데이트: 데몬 기동 시 + 하루 1회 `pip install -U yt-dlp`
+- [x] `com.second815.ytsum.daemon.plist`: `.venv/bin/python -m app.main`, 로그는 `data/logs/` (Telegram 모드 전환 완료)
+- [x] `com.second815.ytsum.chrome.plist`: `start_chrome_worker.sh`. Chrome이 업데이트나 크래시로 종료되면 재실행된다.
+- [x] yt-dlp 매일 업데이트: 데몬 기동 시 + 하루 1회 `pip install -U 'yt-dlp[default]'`
 
 ---
 
@@ -338,15 +400,15 @@ video_id 형식은 `[A-Za-z0-9_-]{11}`이다.
 | S4 | BotFather로 봇 생성, echo 봇으로 폰 공유 → 수신 확인, 내 `chat_id` 확보 | 폰 공유 시 URL 수신 | – |
 
 ### Phase 1 — 파이프라인 MVP, Telegram 없이 (1~2일)
-- [ ] `youtube_url.py`, `transcript.py`(이식 + 압축), `prompt.py` + 테스트 (`tests/fixtures`의 샘플 VTT/SRT)
-- [ ] `db.py`, `scheduler.py` (배정 조건은 우선 단순하게), `worker_api.py`
-- [ ] `extension_worker`: 알람 폴링 → 작업 확인(claim) → **ChatGPT만** 입력/전송/완료 감지/추출 → 결과 보고
-- [ ] `render.py`: HTML → Markdown 저장
+- [x] `youtube_url.py`, `transcript.py`(재구현 + 압축), `prompt.py` + 테스트 (`tests/fixtures`의 샘플 VTT)
+- [x] `db.py`, `scheduler.py`, `worker_api.py`
+- [x] `extension_worker`: 알람 폴링 → 작업 확인(claim) → ChatGPT 입력/전송/완료 감지/추출 → 결과 보고 (자동 검증, 실계정 검증 대기)
+- [x] `render.py`: HTML → Markdown 저장
 - [ ] `python -m app.cli enqueue <url> --site chatgpt` → `data/summaries/`에 md가 생기면 완료
 
 ### Phase 2 — Telegram 연결 (1일)
-- [ ] `bot.py`: 허용 chat_id 확인, URL 수신, 상태 메시지 수정, `/gpt` `/claude` `/status`
-- [ ] `render.py`: Telegram HTML 변환
+- [x] `bot.py`: 허용 chat_id 확인, URL 수신, 상태 메시지 수정, `/gpt` `/claude` `/status`
+- [x] `render.py`: Telegram HTML 변환
   - 허용 태그만 사용: `b i u s a code pre blockquote`
   - 제목은 `<b>`, 목록은 `• `로 바꾸고, 표는 `<pre>`로 넣는다.
   - 4096자 이하로 블록 경계에서 분할하고, 분할 지점에서 태그 짝이 맞는지 보장한다.
@@ -354,13 +416,15 @@ video_id 형식은 `[A-Za-z0-9_-]{11}`이다.
 - [ ] 폰에서 처음부터 끝까지 동작하면 MVP 완료
 
 ### Phase 3 — Claude 웹 + 무인 운영 (1~2일)
-- [ ] `content_claude.js` 완료 감지와 추출
-- [ ] §5 실패 처리 전부: 일시정지/쿨다운/재시도/점유 만료/확장 생존 감시, `/pause` `/resume` `/redo` `/cancel`
-- [ ] 속도 조절과 일일 상한
-- [ ] launchd 두 개 등록, 재부팅 후 자동 복구 확인. 정전을 가정해 전원을 뽑았다 꽂아본다.
+- [x] `content_claude.js` 완료 감지와 추출 (실계정 셀렉터 검증 대기)
+- [x] §5 실패 처리: 일시정지/쿨다운/재시도/점유 만료/확장 생존 감시, `/pause` `/resume` `/redo` `/cancel` (한도 재개 시간은 상대 시간 우선, 불명확하면 기본 쿨다운)
+- [x] 속도 조절과 일일 상한
+- [x] launchd 템플릿 두 개와 경로 치환 설치 도구, Mac 운영 문서
+- [x] launchd 두 개 등록 및 데몬 SIGTERM 후 자동 복구 확인
+- [ ] 재부팅 후 자동 복구 확인. 정전을 가정해 전원을 뽑았다 꽂아본다.
 
 ### Phase 4 — 선택 기능
-- [ ] `FALLBACK_SITE` (ChatGPT 한도 → Claude 웹), `CLAUDE_BACKEND=cli`
+- [x] `FALLBACK_SITE` (ChatGPT 한도 → Claude 웹), `CLAUDE_BACKEND=cli` (CLI 실제 로그인/호출 검증 대기)
 - [ ] 자막 없는 영상: 오디오 다운로드 → `mlx-whisper` 로컬 STT (ffmpeg 필요)
 - [ ] 아주 긴 영상(3시간 이상 라이브) 분할 요약
 - [ ] 요약본 NAS/Obsidian 동기화
