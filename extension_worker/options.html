@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <title>ytsum Chrome Worker 설정</title>
+  <style>
+    body { max-width: 600px; margin: 48px auto; padding: 0 24px; font: 16px/1.6 system-ui; color: #182230; }
+    label { display: block; margin-top: 20px; }
+    input { display: block; width: 100%; box-sizing: border-box; padding: 10px; font: inherit; }
+    button { margin: 20px 12px 0 0; padding: 8px 18px; cursor: pointer; }
+    #status { white-space: pre-wrap; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <h1>ytsum Chrome Worker</h1>
+  <p>작업 전용 Chrome 프로필에서 ChatGPT와 Claude에 로그인한 뒤 설정하세요.</p>
+  <form id="settings">
+    <label>데몬 URL <input id="daemonUrl" type="url" value="http://127.0.0.1:8765" required></label>
+    <label>WORKER_TOKEN <input id="workerToken" type="password" autocomplete="off" required></label>
+    <button type="submit">저장</button>
+    <button type="button" id="test">연결 확인</button>
+  </form>
+  <p id="status" role="status"></p>
+  <p><a href="activate.html">프로그램 변경 적용</a></p>
+  <script src="options.js"></script>
+</body>
+</html>

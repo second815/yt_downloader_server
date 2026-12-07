@@ -1,0 +1,11 @@
+python-telegram-bot>=21
+aiohttp>=3.9
+beautifulsoup4>=4.12
+markdownify>=0.13
+markdown>=3.5          # claude -p 백엔드 결과(Markdown) → HTML 변환용
+python-dotenv>=1.0
+yt-dlp[default]>=2025.11.12  # YouTube JS challenge용 yt-dlp-ejs 포함
+
+# dev
+pytest>=8
+pytest-asyncio>=0.23

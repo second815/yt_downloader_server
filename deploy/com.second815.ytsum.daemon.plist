@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.second815.ytsum.daemon</string>
+  <key>ProgramArguments</key><array>
+    <string>__PROJECT_DIR__/.venv/bin/python</string><string>-m</string><string>app.main</string>
+  </array>
+  <key>WorkingDirectory</key><string>__PROJECT_DIR__</string>
+  <key>EnvironmentVariables</key><dict>
+    <key>PATH</key><string>__PROJECT_DIR__/.venv/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>PYTHONUNBUFFERED</key><string>1</string>
+    <key>TZ</key><string>Asia/Seoul</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>15</integer>
+  <key>Umask</key><integer>63</integer>
+  <key>StandardOutPath</key><string>__PROJECT_DIR__/data/logs/launchd-daemon.out.log</string>
+  <key>StandardErrorPath</key><string>__PROJECT_DIR__/data/logs/launchd-daemon.err.log</string>
+</dict></plist>
