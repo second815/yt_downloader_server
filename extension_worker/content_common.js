@@ -240,9 +240,11 @@
   const PLAIN_COMPONENTS = new Set(["title", "text", "list", "table", "divider", "code", "code-block", "blockquote", "quote", "math",
     "caption", "badge", "cite", "memorycite", "memory-cite"]); // app/widgets.py의 PLAIN_TAGS와 맞춘다
   const PLAIN_TAGS = new Set(["P", "H1", "H2", "H3", "H4", "H5", "H6", "UL", "OL", "PRE", "BLOCKQUOTE", "HR", "TABLE", "BR"]);
+  // ChatGPT는 같은 대화를 두 벌 그려 두고 한 벌을 숨기기도 한다. 숨긴 사본의 답변은 비어 있으므로 보이는 쪽만 쓴다.
+  const shown = node => node.getClientRects().length > 0;
   function answerRoots(config) {
     // data-conversation-role="user"에는 "내가 한 말" 안내만 있고, 질문 글은 말풍선 요소에 있다.
-    const bubbles = [...document.querySelectorAll("[data-user-message-bubble]")];
+    const bubbles = [...document.querySelectorAll("[data-user-message-bubble]")].filter(shown);
     const users = bubbles.length ? bubbles : [...document.querySelectorAll(config.userMessage.join(","))];
     // 요약 요청([요청]으로 시작하는 프롬프트)의 답만 본다. 긴 대화는 위쪽이 화면에서 빠져 있을 수 있다.
     const index = users.findIndex(node => (node.textContent || "").includes("[요청]"));
@@ -250,7 +252,7 @@
     const next = users.slice(index + 1).find(node => !users[index].contains(node));
     const after = node => (users[index].compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING)
       && (!next || (next.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_PRECEDING));
-    const blocks = [...document.querySelectorAll("[data-dil-response]")].filter(after);
+    const blocks = [...document.querySelectorAll("[data-dil-response]")].filter(node => shown(node) && after(node));
     if (blocks.length) return blocks;
     return [...document.querySelectorAll(config.response.join(","))].filter(after)
       .map(node => (config.responseInner && node.querySelector(config.responseInner)) || node);
@@ -285,7 +287,7 @@
       const roots = answerContainers(config);
       // 위쪽 대화는 화면 밖이면 비워져 있다. 첫 요청과 그 답변을 화면 안으로 올려 그려지게 하고 다음 확인 때 다시 찾는다.
       if (!nodes.length) {
-        const prompt = [...document.querySelectorAll("[data-user-message-bubble]")].find(n => (n.textContent || "").includes("[요청]"));
+        const prompt = [...document.querySelectorAll("[data-user-message-bubble]")].find(n => shown(n) && (n.textContent || "").includes("[요청]"));
         if (roots[0]) roots[0].scrollIntoView({block: "start", behavior: "instant"});
         else if (prompt) prompt.scrollIntoView({block: "end", behavior: "instant"});
         else for (const area of document.querySelectorAll("[data-app-action-timeline-scroll]")) area.scrollTo({top: -1e7, behavior: "instant"});
