@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 SITES = ("chatgpt", "claude")
 SITE_LABELS = {"chatgpt": "ChatGPT", "claude": "Claude"}
@@ -53,6 +53,14 @@ class Config:
     ytdlp_auto_update: bool = True
     claude_cli_path: str = "claude"
     claude_cli_model: str | None = None
+    summary_dir: Path | None = None  # 회수한 요약 .md 저장 위치 (비우면 data/summaries)
+    collect_enabled: bool = True  # 전달 완료된 대화에서 요약을 회수해 .md로 저장
+    collect_delay_seconds: int = 180  # 전달 후 첫 회수 시도까지 기다리는 시간
+    capture_widgets: bool = True  # 답변의 시각 요소(ChatGPT 위젯)를 화면에서 찍어 이미지로 저장
+    affine_workspace_id: str | None = None  # 비우면 AFFiNE 업로드 안 함
+    affine_base_url: str = ""  # 문서 링크에 쓸 AFFiNE 서버 주소
+    affine_mcp_path: str = "affine-mcp"
+    affine_operation_dir: Path = field(default_factory=lambda: Path.home() / ".config/affine-mcp/operations")
 
     @property
     def db_path(self) -> Path:
@@ -60,7 +68,7 @@ class Config:
 
     @property
     def summaries_dir(self) -> Path:
-        return self.data_dir / "summaries"
+        return self.summary_dir or self.data_dir / "summaries"
 
     @property
     def transcripts_dir(self) -> Path:
@@ -133,6 +141,25 @@ def load_config(env_file: str | os.PathLike | None = None, *, env: dict | None =
     if not data_dir.is_absolute():
         data_dir = (ROOT_DIR / data_dir).resolve()
 
+    summary_dir = None
+    if (env.get("SUMMARY_DIR") or "").strip():
+        summary_dir = Path(env["SUMMARY_DIR"].strip()).expanduser()
+        if not summary_dir.is_absolute():
+            summary_dir = (ROOT_DIR / summary_dir).resolve()
+
+    # AFFiNE 워크스페이스 ID는 affine_update 프로젝트의 .env를 같이 쓴다 (AFFINE_ENV_FILE).
+    affine_env = {}
+    affine_file = (env.get("AFFINE_ENV_FILE") or "").strip()
+    if affine_file:
+        affine_path = Path(affine_file).expanduser()
+        if not affine_path.is_absolute():
+            affine_path = (ROOT_DIR / affine_path).resolve()
+        if not affine_path.is_file():
+            raise ConfigError(f"AFFINE_ENV_FILE을 찾을 수 없습니다: {affine_path}")
+        affine_env = {k: v for k, v in dotenv_values(affine_path).items() if v}
+    affine_workspace = ((env.get("AFFINE_YOUTUBESUMMARY_WORKSPACE_ID") or "").strip()
+                        or (affine_env.get("AFFINE_YOUTUBESUMMARY_WORKSPACE_ID") or "").strip() or None)
+
     backend = (env.get("CLAUDE_BACKEND") or "web").strip().lower()
     if backend != "web":
         raise ConfigError("요약 요청 전달 방식은 CLAUDE_BACKEND=web만 지원합니다")
@@ -175,6 +202,13 @@ def load_config(env_file: str | os.PathLike | None = None, *, env: dict | None =
         ytdlp_auto_update=(env.get("YTDLP_AUTO_UPDATE") or "1").strip().lower() not in ("0", "false", "no", ""),
         claude_cli_path=(env.get("CLAUDE_CLI_PATH") or "").strip() or "claude",
         claude_cli_model=(env.get("CLAUDE_CLI_MODEL") or "").strip() or None,
+        summary_dir=summary_dir,
+        collect_enabled=(env.get("COLLECT_SUMMARIES") or "1").strip().lower() not in ("0", "false", "no"),
+        collect_delay_seconds=_int(env, "COLLECT_DELAY_SECONDS", 180),
+        capture_widgets=(env.get("CAPTURE_WIDGETS") or "1").strip().lower() not in ("0", "false", "no"),
+        affine_workspace_id=affine_workspace,
+        affine_base_url=(env.get("AFFINE_BASE_URL") or "").strip().rstrip("/"),
+        affine_mcp_path=(env.get("AFFINE_MCP_PATH") or "").strip() or "affine-mcp",
     )
 
     if not cfg.worker_token or cfg.worker_token == "change-me-long-random":
@@ -188,12 +222,15 @@ def load_config(env_file: str | os.PathLike | None = None, *, env: dict | None =
         raise ConfigError("LEASE_SECONDS는 120초 이상이어야 합니다 (heartbeat 주기 30초)")
     if not 1 <= cfg.worker_port <= 65535:
         raise ConfigError("WORKER_PORT는 1~65535 범위여야 합니다")
-    for key in ("min_gap_seconds", "gap_jitter_seconds", "login_retry_seconds", "subtitle_wait_hours"):
+    for key in ("min_gap_seconds", "gap_jitter_seconds", "login_retry_seconds", "subtitle_wait_hours",
+                "collect_delay_seconds"):
         if getattr(cfg, key) < 0:
             raise ConfigError(f"{key}는 0 이상이어야 합니다")
     for key in ("daily_cap_per_site", "job_timeout_seconds", "rate_limit_cooldown_seconds", "extension_stale_seconds"):
         if getattr(cfg, key) <= 0:
             raise ConfigError(f"{key}는 양수여야 합니다")
+    if cfg.affine_workspace_id and not cfg.affine_base_url.startswith(("https://", "http://")):
+        raise ConfigError("AFFiNE에 올리려면 AFFINE_BASE_URL에 서버 주소를 넣으세요 (예: https://affine.example.com)")
     if cfg.subtitle_wait_seconds < 30:
         raise ConfigError("SUBTITLE_WAIT_SECONDS는 30초 이상이어야 합니다")
     for site, host in (("chatgpt", "chatgpt.com"), ("claude", "claude.ai")):

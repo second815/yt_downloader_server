@@ -69,6 +69,15 @@ def create_app(scheduler: Scheduler) -> web.Application:
         scheduler.result(request.match_info["job_id"], request.headers.get("X-Lease-Token", ""), await body(request))
         return web.json_response({"ok": True})
 
+    async def collect_next(request):
+        task = scheduler.collector.next_task()
+        return web.json_response(task) if task else web.Response(status=204)
+
+    async def collect_result(request):
+        outcome = scheduler.collector.result(request.match_info["job_id"], request.headers.get("X-Lease-Token", ""),
+                                             await body(request))
+        return web.json_response({"ok": True, "outcome": outcome})
+
     async def diagnostics(request):
         value = await body(request)
         if len(json.dumps(value, ensure_ascii=False)) > 8192:
@@ -76,10 +85,12 @@ def create_app(scheduler: Scheduler) -> web.Application:
         scheduler.db.set_state("worker_diagnostics", value)
         return web.json_response({"ok": True})
 
-    app = web.Application(middlewares=[authenticated], client_max_size=16 * 1024 * 1024)
+    app = web.Application(middlewares=[authenticated], client_max_size=64 * 1024 * 1024)
     app.add_routes([web.get("/api/health", health), web.get("/api/jobs/next", next_job),
                     web.post("/api/jobs/{job_id}/heartbeat", heartbeat),
                     web.post("/api/jobs/{job_id}/result", result),
+                    web.get("/api/collect/next", collect_next),
+                    web.post("/api/collect/{job_id}/result", collect_result),
                     web.post("/api/worker/diagnostics", diagnostics)])
     return app
 

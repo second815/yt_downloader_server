@@ -86,6 +86,14 @@ class TelegramBot:
                  f"대기열/작업: {state['counts']}", f"오늘 전달: {state['done_today']}",
                  f"오늘 배정: {state['assignments_today']} / 사이트당 {self.config.daily_cap_per_site}회",
                  f"yt-dlp: {version}"]
+        collect = state.get("collect") or {}
+        if self.config.collect_enabled:
+            lines.append(f"요약 md 회수: 저장 {collect.get('collected', 0)}, 대기 {collect.get('pending', 0)}, "
+                         f"실패 {collect.get('failed', 0)}")
+        if self.config.affine_workspace_id:
+            affine = state.get("affine") or {}
+            lines.append(f"AFFiNE 업로드: 완료 {affine.get('uploaded', 0)}, 대기 {affine.get('pending', 0)}, "
+                         f"실패 {affine.get('failed', 0)}")
         if state["pause_reason"]:
             lines.append(f"일시정지 사유: {state['pause_reason']}")
         for site, until in state["cooldowns"].items():

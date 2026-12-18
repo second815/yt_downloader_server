@@ -6,8 +6,9 @@ globalThis.YTSUM_SITES = {
     send: ['button[type="submit"][aria-label="보내기"]', 'button[data-testid="send-button"]', 'button[data-testid="composer-submit-button"]', 'button[aria-label="Send prompt"]', 'button[aria-label="Send message"]', 'button[aria-label="메시지 보내기"]', 'button[aria-label="프롬프트 보내기"]'],
     sendFallback: 'form button[type="submit"], form button:has(svg)',
     stop: ['button[data-testid="stop-button"]', 'button[aria-label="중지"]', 'button[aria-label="Stop"]', 'button[aria-label="Stop generating"]', 'button[aria-label*="생성 중지"]'],
-    response: ['[data-message-author-role="assistant"]'],
-    userMessage: ['[data-message-author-role="user"]'],
+    // 2026-12 화면 개편 뒤에는 data-conversation-role / data-chatgpt-assistant-response를 쓴다.
+    response: ['[data-message-author-role="assistant"]', '[data-chatgpt-assistant-response]'],
+    userMessage: ['[data-message-author-role="user"]', '[data-conversation-role="user"]'],
     responseInner: '.markdown',
     login: ['button[data-testid="login-button"]'],
     // 로그인 상태 표시. 이것이 보이면 login 버튼이 잠깐 보여도 로그아웃으로 보지 않는다.

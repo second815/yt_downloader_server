@@ -1,6 +1,6 @@
 # yt_downloader_server
 
-Telegram으로 YouTube 링크를 보내면 Mac이 자막을 추출해 Chrome의 ChatGPT/Claude에 요약 요청을 전달한다. 사이트의 요청 접수를 확인하면 Telegram에 **“ChatGPT에 요약 요청을 전달했습니다. 요약은 ChatGPT에서 진행됩니다.”**라고 알리고 다음 작업을 받는다. 요약 완료를 기다리거나 답변을 수집·저장·첨부하지 않는다. 대화 URL이 확인되면 알림에 함께 넣는다.
+Telegram으로 YouTube 링크를 보내면 Mac이 자막을 추출해 Chrome의 ChatGPT/Claude에 요약 요청을 전달한다. 사이트의 요청 접수를 확인하면 Telegram에 **“ChatGPT에 요약 요청을 전달했습니다. 요약은 ChatGPT에서 진행됩니다.”**라고 알리고 다음 작업을 받는다. 전달 단계에서는 요약 완료를 기다리지 않는다. 대화 URL이 확인되면 알림에 함께 넣고, 요약이 끝나면 별도 회수 단계가 결과를 `.md`로 저장한다([요약 md 회수](#요약-md-회수)).
 
 전달 후에는 탭을 닫아도 작업이 실패하지 않는다. 탭을 열어둔 경우 다음 요청이 배정되면 이전 작업 탭을 닫고 새 요청을 처리한다. 일반 Chrome 탭은 건드리지 않는다. 현재 설계는 [PLAN.md](PLAN.md)의 v3 변경 사항을 따른다.
 
@@ -48,6 +48,34 @@ zsh deploy/start_chrome_worker.sh
 
 기존 설치는 확장 옵션의 **프로그램 변경 적용**을 누르거나 `chrome://extensions`에서 새로고침한다. 새 버전은 0.2.0이며 구버전 확장에는 새 작업을 배정하지 않는다. 자체 업데이트 페이지는 Chrome의 [`runtime.reload()`](https://developer.chrome.com/docs/extensions/reference/api/runtime#method-reload)를 사용한다.
 
+## 요약 md 회수
+
+전달과 분리된 단계다. 확장은 전달할 작업이 없을 때만 회수를 한 건씩 맡는다. 전달 후 `COLLECT_DELAY_SECONDS`(기본 3분)가 지난 대화부터 처리한다.
+
+1. 같은 사이트 탭이 열려 있으면 그 탭에서, 없으면 백그라운드 탭을 잠깐 열어 로그인된 세션으로 대화 JSON을 GET으로 읽는다. ChatGPT는 `/backend-api/conversation/{id}`, Claude는 `/api/organizations/{org}/chat_conversations/{id}`를 쓴다. 현재 분기의 마지막 질문 뒤 답변을 마크다운 원문 그대로 가져온다.
+2. JSON을 읽지 못하면(사이트 변경 등) 대화 화면을 백그라운드 탭으로 열어 마지막 답변 HTML을 읽고 데몬이 마크다운으로 바꾼다.
+3. 생성 완료가 확인된 답변만 저장한다. 완료 표시를 읽지 못하면 2분 간격으로 두 번 같은 본문일 때 저장한다. 아직 생성 중이면 5분, 10분, 20분… 최대 1시간 간격으로 다시 시도하고, 12회(약 10시간) 뒤 실패 처리한다. 일시 오류는 6회, 대화가 없으면(404) 바로 실패 처리하며 로그인 문제는 횟수에 넣지 않고 15분 뒤 다시 시도한다.
+4. 저장 위치는 `SUMMARY_DIR`(기본 `data/summaries/`), 채널명 폴더 아래에 `YYYY-MM-DD_채널명_영상제목.md`(전달한 날짜)로 저장한다(예: `summaries/조코딩 JoCoding/2026-12-15_조코딩 JoCoding_….md`). 채널명이 없으면 `채널없음` 폴더를 쓴다. 데몬은 시작할 때 폴더 밖에 있는 기존 요약 파일을 채널 폴더로 옮기고 DB 경로도 고친다. 같은 이름이 이미 다른 작업의 파일이면 `_사이트_작업ID`를 붙인다. 앞부분에 제목, 채널, 영상 URL, 대화 URL, 요청과 회수 시각을 YAML로 넣는다.
+5. 저장하거나 실패하면 Telegram으로 알린다. 기능 도입 전에 전달된 작업은 건별 알림 없이 모두 끝났을 때 한 번만 알린다.
+
+### 시각 요소(위젯) 캡처
+
+ChatGPT는 카드, 사진, 차트, 계산기를 코드로만 저장하고 화면에서 그린다. 회수할 때 답변에 위젯이 있으면 확장이 대화를 새 탭으로 열어 `chrome.debugger`로 위젯을 하나씩 PNG로 찍고(밝은 테마, 폭 768px, 2배 해상도) 탭을 닫는다. 찍는 동안 Chrome에 디버깅 안내 띠가 잠깐 뜬다.
+
+- 이미지는 채널 폴더의 `assets/<작업ID>/widget-01.png`에 저장하고 md의 위젯 자리에 링크한다. 화면과 md의 위젯 수가 맞지 않거나 찍지 못한 위젯은 안의 글자만 인용문으로 남긴다.
+- 조작 요소(입력칸, 슬라이더)는 처음 값 그대로의 그림이 된다. 조작하려면 원본 대화 링크를 연다.
+- 끄려면 `CAPTURE_WIDGETS=0`. 화면 구조가 바뀌면 `content_common.js`의 `answerRoots`와 `isWidget`을 고친다.
+
+### AFFiNE 업로드
+
+md가 저장되면 AFFiNE의 Youtube Summary 워크스페이스(`AFFINE_ENV_FILE`이 가리키는 affine_update/.env의 `AFFINE_YOUTUBESUMMARY_WORKSPACE_ID`)에 문서로 올린다. 로컬과 같은 채널명 폴더를 사이드바에 만들어 넣고, 문서 제목은 md 파일 이름이다. 맨 위의 YAML은 채널, 영상, 대화 링크 목록으로 바꾼다. 업로드가 끝나면 Telegram에 문서 링크를 보낸다(이때 md 저장 알림을 함께 대신한다).
+
+- 쓰기는 `affine-mcp login --save-credentials`로 로그인해 둔 affine-mcp CLI를 데몬이 한 건씩 실행해 처리한다(`AFFINE_OPERATION_DIR=~/.config/affine-mcp/operations`). 워크스페이스의 `aff_mcp_` 토큰은 AFFiNE 내장 MCP용이라 읽기와 검색만 되어 쓰지 않는다.
+- 같은 제목 문서가 이미 있으면 그 문서의 내용만 새로 바꾼다(링크 유지). AFFiNE에서 직접 고친 내용은 덮어쓴다. 위젯 이미지는 원래 자리에 이미지 블록으로 넣는다. 실패하면 5분, 10분… 최대 1시간 간격으로 8회 시도한 뒤 Telegram으로 실패를 알린다. 다시 올리려면 `.venv/bin/python -m app.cli reupload <id>`.
+- 기능 도입 전에 저장된 md는 한꺼번에 올리고, 끝나면 링크 목록을 메시지 길이에 맞춰 나눠 보낸다.
+
+대화 URL이 기록되지 않은 작업은 회수하지 않는다. `/status`와 `app.cli status`에 회수 현황이 나온다. 다시 받으려면 `.venv/bin/python -m app.cli recollect <id>`를 실행한다(같은 파일을 덮어쓴다). 대화 JSON 주소는 공식 API가 아니므로 사이트가 바뀌면 화면 읽기로 넘어가며, 둘 다 실패하면 Telegram 실패 알림에 이유가 나온다.
+
 ## Telegram 없이 실행
 
 터미널 하나에서 데몬을 실행한다.
@@ -63,7 +91,7 @@ zsh deploy/start_chrome_worker.sh
 .venv/bin/python -m app.cli status
 ```
 
-`VIDEO_ID_11`은 실제 11자리 영상 ID로 바꾼다. 사이트에 전달되면 작업 상태가 `handed_off`가 되고 `conversation_url`에 대화 링크가 기록된다(확인 가능한 경우). `.md`는 생성하지 않는다. 제어는 `pause`, `resume`, `cancel <id>`다. CLI는 데몬과 같은 DB를 사용하며 데몬이 꺼져 있어도 접수할 수 있다. `--env-file /path/to/.env`는 서브명령 앞에 둔다.
+`VIDEO_ID_11`은 실제 11자리 영상 ID로 바꾼다. 사이트에 전달되면 작업 상태가 `handed_off`가 되고 `conversation_url`에 대화 링크가 기록된다(확인 가능한 경우). 요약이 끝나면 회수 단계가 `.md`를 만든다. 제어는 `pause`, `resume`, `cancel <id>`다. CLI는 데몬과 같은 DB를 사용하며 데몬이 꺼져 있어도 접수할 수 있다. `--env-file /path/to/.env`는 서브명령 앞에 둔다.
 
 ## Telegram 실행
 
@@ -80,7 +108,7 @@ zsh deploy/start_chrome_worker.sh
 | `/pause`, `/resume` | 새 요청 전달 일시정지·재개 |
 | `/cancel <id>` | 아직 전달되지 않은 작업 취소 (이미 전달된 웹 생성은 제어하지 않음) |
 
-같은 영상·사이트의 전달 진행 중 요청은 합친다. 전달 완료 후 같은 링크를 보내면 새로운 세션을 시작한다. 기존 상태 메시지를 전달 완료 알림으로 수정하며, 요약 본문이나 첨부 파일을 보내지 않는다. Telegram 전송 성공 직후 DB 기록 전에 프로세스가 종료되면 알림 하나가 중복될 수 있다.
+같은 영상·사이트의 전달 진행 중 요청은 합친다. 전달 완료 후 같은 링크를 보내면 새로운 세션을 시작한다. 기존 상태 메시지를 전달 완료 알림으로 수정한다. 요약 본문이나 첨부 파일은 보내지 않고, md 저장 알림에 파일 경로만 넣는다. Telegram 전송 성공 직후 DB 기록 전에 프로세스가 종료되면 알림 하나가 중복될 수 있다.
 
 기본 추가 간격은 0초다(`MIN_GAP_SECONDS=0`, `GAP_JITTER_SECONDS=0`). 다음 요청은 이전 AI 생성 완료를 기다리지 않고 다음 폴링에서 배정된다(최대 약 30초). 사이트별 하루 30회 상한과 선택적 `QUIET_HOURS`는 유지한다. 날짜는 데몬의 로컬 시간대(LaunchAgent는 Asia/Seoul)를 따른다. 로그인/사람 확인은 전체 일시정지, 한도는 사이트별 쿨다운, 전달 전 오류/타임아웃/lease 만료는 한 번 재시도한다. 전달이 확인된 뒤의 탭 닫힘이나 늦은 오류는 재시도하지 않는다.
 
@@ -96,6 +124,8 @@ API는 `127.0.0.1`에만 바인드하며 모든 요청에 `X-Worker-Token`이 �
 | `GET /api/jobs/next` | 작업 배정 또는 204 |
 | `POST /api/jobs/{id}/heartbeat` | 전달 중 lease 갱신 |
 | `POST /api/jobs/{id}/result` | `status: handed_off` 전달 확인 또는 전달 실패 보고 |
+| `GET /api/collect/next` | 요약 회수 한 건 배정(5분 점유) 또는 204 |
+| `POST /api/collect/{id}/result` | 회수 결과(`ok`, `not_ready`, `login_required`, `not_found`, `error`). `X-Lease-Token` 필요 |
 
 확장은 `X-Worker-Protocol: handoff-v1`을 보낸다. 배정 응답에는 `mode: handoff`, `lease_token`, `timeout_seconds`가 포함된다. heartbeat/result에는 해당 배정의 `X-Lease-Token`도 보낸다. 취소되거나 만료된 배정은 410으로 거부한다. 전달 확인은 멱등 처리하며, 늦은 오류가 전달 완료를 취소하지 않는다. `X-Worker-Busy: 1`은 새 배정 없이 생존 시각만 갱신한다. 동시 데몬 실행은 DATA_DIR 파일 잠금으로 차단한다.
 

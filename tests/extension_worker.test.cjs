@@ -38,20 +38,28 @@ function harness(localConfig = null) {
     action: {onClicked: event(), setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {}},
     windows: {
       async create() {
-        const tab = {id: nextId++, windowId: 1, url: "about:blank"}; tabs.set(tab.id, tab);
+        const tab = {id: nextId++, windowId: 1, url: "about:blank", status: "complete"}; tabs.set(tab.id, tab);
         return {id: 1, tabs: [tab]};
       },
       update: async () => ({id: 1})
     },
     tabs: {
       onRemoved: event(),
-      async create(options) { const tab = {id: nextId++, ...options}; tabs.set(tab.id, tab); return tab; },
+      async create(options) { const tab = {id: nextId++, status: "complete", ...options}; tabs.set(tab.id, tab); createdTabs.push(tab); return tab; },
+      async query({url}) { const prefix = url.replace("*", ""); return [...tabs.values()].filter(tab => (tab.url || "").startsWith(prefix)); },
       async update(id, options) { Object.assign(tabs.get(id), options); return tabs.get(id); },
       async reload(id) { tabs.get(id).reloaded = true; },
       async get(id) { if (!tabs.has(id)) throw new Error("no tab"); return tabs.get(id); },
       async remove(id) { tabs.delete(id); chrome.tabs.onRemoved.emit(id); },
-      sendMessage: async () => ({})
+      sendMessage: async (tabId, message) => tabMessage(tabId, message)
     }
+  };
+  const createdTabs = [], tabMessages = [];
+  let collectTask = null, collectResults = [], tabReplies = {};
+  const tabMessage = async (tabId, message) => {
+    tabMessages.push({tabId, ...message});
+    if (message.action === "worker:collect") return tabReplies[message.mode];
+    return {};
   };
   let queued = true, nextJob = job, failResult = false, goneHeartbeat = false, build = null;
   const fetch = async (url, options) => {
@@ -61,6 +69,15 @@ function harness(localConfig = null) {
     const pathname = new URL(url).pathname;
     calls.push({pathname, options});
     let status = 200, result = {ok: true, paused: false, queue_len: 0};
+    if (pathname === "/api/collect/next") {
+      const task = collectTask;
+      collectTask = null;
+      return {status: task ? 200 : 204, ok: true, json: async () => structuredClone(task), headers: {get: () => null}};
+    }
+    if (pathname.startsWith("/api/collect/")) {
+      collectResults.push({body: JSON.parse(options.body), lease: options.headers["X-Lease-Token"]});
+      return {status: 200, ok: true, json: async () => ({ok: true}), headers: {get: () => null}};
+    }
     if (pathname.endsWith("/next")) {
       if (!queued || options.headers["X-Worker-Busy"]) status = 204;
       else { queued = false; result = nextJob; }
@@ -77,7 +94,7 @@ function harness(localConfig = null) {
     chrome.action.onClicked.listeners.length = 0;
     chrome.alarms.onAlarm.listeners.length = 0;
     chrome.tabs.onRemoved.listeners.length = 0;
-    const context = vm.createContext({chrome, fetch, URL, AbortSignal, console: {warn() {}}, Date, Promise});
+    const context = vm.createContext({chrome, fetch, URL, AbortSignal, console: {warn() {}}, Date, Promise, setTimeout});
     vm.runInContext(source, context);
   }
   const flush = async () => { for (let i = 0; i < 12; i++) await new Promise(resolve => setImmediate(resolve)); };
@@ -85,7 +102,9 @@ function harness(localConfig = null) {
   const message = (value, sender = {}) => new Promise(resolve => chrome.runtime.onMessage.listeners[0](value, sender, resolve));
   const sender = () => ({tab: {id: chrome.storage.session.data.current.tabId}, url: "https://chatgpt.com/"});
   boot();
-  return {chrome, tabs, calls, job, boot, flush, poll, message, sender,
+  return {chrome, tabs, calls, job, boot, flush, poll, message, sender, createdTabs, tabMessages,
+    collectResults: () => collectResults,
+    setCollect(task, replies) { collectTask = task; tabReplies = replies; },
     queueNext() { queued = true; nextJob = {...job, job_id: "next-job", lease_token: "next-lease"}; },
     failResult: value => { failResult = value; }, goneHeartbeat: () => { goneHeartbeat = true; },
     setBuild: value => { build = value; }, stopQueue: () => { queued = false; }};
@@ -399,4 +418,143 @@ test("a disabled send button never falls through to an unrelated form button", a
   await h.flush();
   assert.equal(h.reports[0].status, "input_rejected");
   assert.equal(h.fallbackChecks(), 0);
+});
+
+const collectTask = {collect_id: "job77", site: "chatgpt", conversation_url: "https://chatgpt.com/c/abc-123",
+  conversation_id: "abc-123", lease_token: "collect-lease"};
+const settle = async h => { for (let i = 0; i < 6; i++) await h.flush(); };
+
+test("idle worker collects a summary in a background tab and closes only the tab it opened", async () => {
+  const h = harness();
+  h.stopQueue();
+  h.setCollect(collectTask, {api: {status: "ok", source: "api", markdown: "# 요약", complete: true}});
+  await h.poll();
+  await settle(h);
+  assert.equal(h.createdTabs.length, 1);
+  assert.equal(h.createdTabs[0].url, "https://chatgpt.com/");
+  assert.equal(h.createdTabs[0].active, false);
+  assert.equal(h.tabs.size, 0);
+  assert.deepEqual(h.collectResults(), [{body: {status: "ok", source: "api", markdown: "# 요약", complete: true}, lease: "collect-lease"}]);
+  assert.equal(h.tabMessages[0].conversationId, "abc-123");
+});
+
+test("collection reuses an open site tab and falls back to the conversation page when the JSON fails", async () => {
+  const h = harness();
+  h.stopQueue();
+  const existing = await h.chrome.tabs.create({url: "https://chatgpt.com/c/other", active: true});
+  h.createdTabs.length = 0;
+  h.setCollect(collectTask, {api: {status: "error", detail: "conversation HTTP 500"},
+    dom: {status: "ok", source: "dom", html: "<p>요약</p>", complete: null}});
+  await h.poll();
+  await settle(h);
+  assert.equal(h.tabMessages[0].tabId, existing.id);
+  assert.equal(h.tabMessages[1].mode, "dom");
+  assert.equal(h.createdTabs.length, 1);
+  assert.equal(h.createdTabs[0].url, collectTask.conversation_url);
+  assert.ok(h.tabs.has(existing.id));
+  assert.equal(h.tabs.size, 1);
+  assert.equal(h.collectResults()[0].body.source, "dom");
+});
+
+test("collection never opens an address outside the site", async () => {
+  const h = harness();
+  h.stopQueue();
+  h.setCollect({...collectTask, conversation_url: "https://evil.test/c/abc-123"}, {});
+  await h.poll();
+  await settle(h);
+  assert.equal(h.createdTabs.length, 0);
+  assert.equal(h.collectResults()[0].body.status, "not_found");
+});
+
+function collectContent(site, responses) {
+  const requests = [];
+  const listeners = event();
+  const chrome = {runtime: {onMessage: listeners, sendMessage: async () => ({job: null})}};
+  const fetch = async (url, options) => {
+    requests.push({url, options});
+    const value = responses[url.split("?")[0]];
+    if (!value) return {status: 404, ok: false, json: async () => ({})};
+    return {status: value.status || 200, ok: !value.status || value.status < 300, json: async () => structuredClone(value.body)};
+  };
+  const document = {title: "", cookie: "lastActiveOrg=org-b", querySelector: () => null, querySelectorAll: () => []};
+  const context = vm.createContext({chrome, fetch, document, location: {pathname: "/"}, getComputedStyle: () => ({visibility: "visible"}),
+    setTimeout, setInterval: () => 1, clearInterval() {}, Date});
+  for (const name of ["sites.js", "content_common.js", `content_${site}.js`]) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../extension_worker", name), "utf8"), context);
+  }
+  const ask = message => new Promise(resolve => {
+    const handled = listeners.listeners.map(fn => fn(message, {id: "ext"}, resolve));
+    if (!handled.includes(true)) resolve(undefined);
+  });
+  return {requests, ask, context};
+}
+
+const chatgptConversation = (status = "finished_successfully") => ({
+  current_node: "h1",
+  mapping: {
+    root: {parent: null, message: null},
+    sys: {parent: "root", message: {author: {role: "user"}, metadata: {is_visually_hidden_from_conversation: true}, content: {content_type: "text", parts: ["숨김"]}}},
+    u1: {parent: "sys", message: {author: {role: "user"}, content: {content_type: "text", parts: ["자막 요약해"]}}},
+    t1: {parent: "u1", message: {author: {role: "assistant"}, recipient: "all", content: {content_type: "thoughts", thoughts: []}, status: "finished_successfully"}},
+    a1: {parent: "t1", message: {author: {role: "assistant"}, recipient: "all", content: {content_type: "text", parts: ["## 한 줄 요약\n내용\ue200cite\ue202turn0\ue201"]}, status: "finished_successfully", end_turn: false}},
+    old: {parent: "u1", message: {author: {role: "assistant"}, content: {content_type: "text", parts: ["버려진 분기"]}, status: "finished_successfully"}},
+    a2: {parent: "a1", message: {author: {role: "assistant"}, recipient: "all", content: {content_type: "text", parts: ["## 결론"]}, status, end_turn: true}},
+    // 화면에 나오지 않는 숨김 사본은 본문에 넣지 않는다
+    h1: {parent: "a2", message: {author: {role: "assistant"}, recipient: "all", metadata: {is_visually_hidden_from_conversation: true}, content: {content_type: "text", parts: ["## 결론 사본"]}, status: "finished_successfully", end_turn: true}}
+  }
+});
+
+test("ChatGPT summary is read as markdown from the current branch with a bearer token", async () => {
+  const h = collectContent("chatgpt", {
+    "/api/auth/session": {body: {accessToken: "tok"}},
+    "/backend-api/conversation/abc-123": {body: chatgptConversation()}
+  });
+  const result = await h.ask({action: "worker:collect", mode: "api", site: "chatgpt", conversationId: "abc-123"});
+  assert.equal(result.status, "ok");
+  assert.equal(result.complete, true);
+  assert.equal(result.markdown, "## 한 줄 요약\n내용\n\n## 결론");
+  assert.equal(h.requests[1].options.headers.Authorization, "Bearer tok");
+  assert.ok(h.requests.every(r => !r.options.method || r.options.method === "GET"));
+});
+
+test("ChatGPT answer still streaming is reported incomplete, and a missing token means login", async () => {
+  let h = collectContent("chatgpt", {"/api/auth/session": {body: {accessToken: "tok"}},
+    "/backend-api/conversation/abc-123": {body: chatgptConversation("in_progress")}});
+  assert.equal((await h.ask({action: "worker:collect", mode: "api", site: "chatgpt", conversationId: "abc-123"})).complete, false);
+  h = collectContent("chatgpt", {"/api/auth/session": {body: {}}});
+  assert.equal((await h.ask({action: "worker:collect", mode: "api", site: "chatgpt", conversationId: "abc-123"})).status, "login_required");
+});
+
+test("Claude summary is found in the active organization and follows the current leaf", async () => {
+  const conversation = {current_leaf_message_uuid: "a2", chat_messages: [
+    {uuid: "h1", sender: "human", parent_message_uuid: "root", content: [{type: "text", text: "요약해"}]},
+    {uuid: "a1", sender: "assistant", parent_message_uuid: "h1", content: [{type: "text", text: "옛 답변"}], stop_reason: "end_turn"},
+    {uuid: "a2", sender: "assistant", parent_message_uuid: "h1", content: [{type: "thinking", thinking: "..."}, {type: "text", text: "# 새 요약"}], stop_reason: "end_turn"}
+  ]};
+  const h = collectContent("claude", {
+    "/api/organizations": {body: [{uuid: "org-a"}, {uuid: "org-b"}]},
+    "/api/organizations/org-b/chat_conversations/conv-1": {body: conversation}
+  });
+  const result = await h.ask({action: "worker:collect", mode: "api", site: "claude", conversationId: "conv-1"});
+  assert.deepEqual({...result}, {status: "ok", source: "api", markdown: "# 새 요약", complete: true});
+  assert.ok(h.requests[1].url.includes("/org-b/"));
+});
+
+test("collect requests from a web page are ignored", async () => {
+  const h = collectContent("claude", {});
+  const listeners = h.context.chrome.runtime.onMessage.listeners;
+  const handled = listeners.map(fn => fn({action: "worker:collect", mode: "api", site: "claude", conversationId: "x"}, {id: "ext", tab: {id: 1}}, () => {}));
+  assert.ok(!handled.includes(true));
+  assert.equal(h.requests.length, 0);
+});
+
+test("a follow-up question does not replace the original summary", async () => {
+  const data = chatgptConversation();
+  data.mapping.u2 = {parent: "h1", message: {author: {role: "user"}, content: {content_type: "text", parts: ["md로 저장해줘"]}}};
+  data.mapping.a3 = {parent: "u2", message: {author: {role: "assistant"}, recipient: "all", content: {content_type: "text", parts: ["저장했습니다"]}, status: "in_progress"}};
+  data.current_node = "a3";
+  const h = collectContent("chatgpt", {});
+  const result = h.context.YTSUM_COLLECT.chatgptExtract(data);
+  assert.equal(result.markdown, "## 한 줄 요약\n내용\n\n## 결론");
+  assert.equal(result.complete, true);
 });

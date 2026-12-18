@@ -11,6 +11,8 @@ from datetime import datetime
 from urllib.parse import urlsplit
 
 from . import chrome, doctor, firefox
+from .affine import AffineUploader
+from .collect import Collector
 from .config import Config, SITES
 from .db import ACTIVE_STATUSES, ASSIGNED, CANCELED, HANDED_OFF, FAILED, QUEUED, READY, TRANSCRIBING, DB, Job
 from .prompt import build_prompt
@@ -48,6 +50,9 @@ class Scheduler:
         self._extract_task: asyncio.Task | None = None
         self.updating_ytdlp = False
         self._started_at = clock()
+        self.collector = Collector(config, db, clock=clock, notice=self._notice)
+        self.affine = AffineUploader(config, db, clock=clock, notice=self._notice)
+        self._affine_task: asyncio.Task | None = None
 
     def enqueue(self, url: str, site: str | None = None, *, force: bool = False,
                 chat_id: int | None = None, status_msg_id: int | None = None) -> tuple[Job, str]:
@@ -392,6 +397,10 @@ class Scheduler:
                 await self._restart_chrome(now, restart["count"] + 1, "확장 코드 버전 불일치")
         if self.config.ytdlp_cookies_browser == "firefox":
             await self._watch_firefox(now)
+        if not self._affine_task or self._affine_task.done():
+            upload = self.affine.next_job()
+            if upload:
+                self._affine_task = asyncio.create_task(self.affine.process(upload))
         if not self.updating_ytdlp and (not self._extract_task or self._extract_task.done()):
             with self.db.transaction():
                 job = next((j for j in self.db.jobs_with_status(QUEUED)
@@ -405,6 +414,10 @@ class Scheduler:
         self.migrate_handoff_workflow()
         self.db.reset_stale_transcribing()
         try:
+            self.collector.organize()
+        except OSError:
+            log.exception("summary folder migration failed")
+        try:
             while True:
                 try:
                     await self.tick()
@@ -412,7 +425,7 @@ class Scheduler:
                     log.exception("scheduler tick failed")
                 await asyncio.sleep(1)
         finally:
-            for task in (self._extract_task, self._login_task):
+            for task in (self._extract_task, self._login_task, self._affine_task):
                 if task and not task.done():
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
@@ -511,4 +524,5 @@ class Scheduler:
                 "next_allowed_at": self.db.get_state("next_allowed_at", 0),
                 "extension_last_seen": self.db.get_state("extension_last_seen"),
                 "worker_update_required": self.db.get_state("worker_update_required", False),
-                "last_error": self.db.get_state("last_error")}
+                "last_error": self.db.get_state("last_error"),
+                "collect": self.collector.counts(), "affine": self.affine.counts()}

@@ -54,6 +54,15 @@ CREATE TABLE IF NOT EXISTS jobs (
     result_html      TEXT,
     result_text      TEXT,
     error            TEXT,
+    collect_status   TEXT,              -- 요약 .md 회수: NULL(대기) | collected | failed
+    collect_attempts INTEGER NOT NULL DEFAULT 0,
+    collect_next_at  REAL,
+    collect_error    TEXT,
+    affine_status    TEXT,              -- AFFiNE 업로드: NULL(대기) | uploaded | failed
+    affine_doc_id    TEXT,
+    affine_attempts  INTEGER NOT NULL DEFAULT 0,
+    affine_next_at   REAL,
+    affine_error     TEXT,
     created_at       REAL NOT NULL,
     updated_at       REAL NOT NULL,
     finished_at      REAL
@@ -112,6 +121,15 @@ class Job:
     result_html: str | None
     result_text: str | None
     error: str | None
+    collect_status: str | None
+    collect_attempts: int
+    collect_next_at: float | None
+    collect_error: str | None
+    affine_status: str | None
+    affine_doc_id: str | None
+    affine_attempts: int
+    affine_next_at: float | None
+    affine_error: str | None
     created_at: float
     updated_at: float
     finished_at: float | None
@@ -146,6 +164,15 @@ class DB:
         self.conn.executescript(SCHEMA)
         # 기존 개발 DB도 보존하며 새 필드만 추가한다.
         for table, column, definition in (("jobs", "lease_token", "TEXT"),
+                                           ("jobs", "collect_status", "TEXT"),
+                                           ("jobs", "collect_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                                           ("jobs", "collect_next_at", "REAL"),
+                                           ("jobs", "collect_error", "TEXT"),
+                                           ("jobs", "affine_status", "TEXT"),
+                                           ("jobs", "affine_doc_id", "TEXT"),
+                                           ("jobs", "affine_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                                           ("jobs", "affine_next_at", "REAL"),
+                                           ("jobs", "affine_error", "TEXT"),
                                            ("subscribers", "delivered", "INTEGER NOT NULL DEFAULT 0")):
             columns = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
             if column not in columns:
