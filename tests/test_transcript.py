@@ -59,7 +59,7 @@ async def test_no_subtitles_is_readable_failure(config, monkeypatch):
     async def run(args, timeout):
         return 0, json.dumps({"subtitles": {}, "automatic_captions": {}}), "No subtitles"
     monkeypatch.setattr(tr, "_run_ytdlp", run)
-    with pytest.raises(tr.TranscriptError, match="자막이 없습니다"):
+    with pytest.raises(tr.TranscriptError, match="자막이 아직 없습니다"):
         await tr.get_transcript("https://youtu.be/abcdefghijk", config)
 
 
@@ -114,6 +114,15 @@ async def test_live_without_captions_is_retryable(config, monkeypatch):
     with pytest.raises(tr.TranscriptError, match="라이브") as info:
         await tr.get_transcript("https://youtu.be/abcdefghijk", config)
     assert info.value.kind == "live" and info.value.retry_after
+
+
+async def test_video_without_captions_waits_for_them(config, monkeypatch):
+    async def run(args, timeout):
+        return 0, json.dumps({"live_status": "not_live", "subtitles": {}, "automatic_captions": {}}), ""
+    monkeypatch.setattr(tr, "_run_ytdlp", run)
+    with pytest.raises(tr.TranscriptError, match="아직 없습니다") as info:
+        await tr.get_transcript("https://youtu.be/abcdefghijk", config)
+    assert info.value.kind == "no_subs" and info.value.retry_after
 
 
 def test_rotated_cookies_are_retryable():

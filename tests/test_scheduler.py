@@ -433,18 +433,88 @@ async def test_live_video_waits_for_captions(scheduler, db, clock):
     from app.transcript import TranscriptError
 
     async def extract(url, cfg):
-        raise TranscriptError("라이브 직후", kind="live", retry_after=1800)
+        raise TranscriptError("라이브 직후", kind="live", retry_after=60)
     scheduler.extractor = extract
     job, _ = scheduler.enqueue("https://youtu.be/abcdefghijk")
     await _extract_once(scheduler)
     assert db.get_job(job.id).status == "queued" and scheduler.cookie_refreshes == []
-    assert db.get_state(f"extract_retry:{job.id}")["at"] == clock() + 1800
+    assert db.get_state(f"extract_retry:{job.id}")["at"] == clock() + 60
     # 다른 영상은 기다리지 않고 먼저 처리된다
     other, _ = scheduler.enqueue("https://youtu.be/bbbbbbbbbbb")
     await _extract_once(scheduler)
     assert db.get_job(other.id).status == "queued"  # 같은 추출기라 실패하지만 먼저 시도됐다
     assert db.get_state(f"extract_retry:{other.id}")
     assert scheduler.cancel(job.id) and db.get_state(f"extract_retry:{job.id}") is None
+
+
+async def test_missing_captions_polled_every_minute_until_they_appear(scheduler, db, clock):
+    from app.transcript import Transcript, TranscriptError
+    misses = [0]
+
+    async def extract(url, cfg):
+        if misses[0] < 5:
+            misses[0] += 1
+            raise TranscriptError("사용 가능한 자막이 아직 없습니다", kind="no_subs", retry_after=60)
+        return Transcript("제목", "채널", 60, "ko", "[00:00] 자막")
+    scheduler.extractor = extract
+    job, _ = scheduler.enqueue("https://youtu.be/abcdefghijk")
+    await _extract_once(scheduler)
+    assert db.get_job(job.id).status == "queued" and "자막 대기 1회째" in db.get_job(job.id).error
+    notice = scheduler.events.get_nowait()
+    assert "1분마다" in notice and "최대 24시간" in notice and f"/cancel {job.id}" in notice
+    clock.advance(59)
+    await _extract_once(scheduler)
+    assert misses[0] == 1  # 1분이 지나기 전에는 다시 확인하지 않는다
+    for _ in range(4):
+        clock.advance(60)
+        await _extract_once(scheduler)
+    assert misses[0] == 5 and scheduler.events.qsize() == 0  # 알림은 처음 한 번만
+    clock.advance(60)
+    await _extract_once(scheduler)
+    assert db.get_job(job.id).status == "ready"
+    assert "자동 재시도로 성공" in scheduler.events.get_nowait()
+    assert db.get_state(f"extract_retry:{job.id}") is None
+
+
+async def test_caption_wait_gives_up_after_limit(scheduler, db, clock, config):
+    from app.transcript import TranscriptError
+    config.subtitle_wait_hours = 1
+
+    async def extract(url, cfg):
+        raise TranscriptError("사용 가능한 자막이 아직 없습니다", kind="no_subs", retry_after=60)
+    scheduler.extractor = extract
+    job, _ = scheduler.enqueue("https://youtu.be/abcdefghijk")
+    for _ in range(60):
+        await _extract_once(scheduler)
+        clock.advance(60)
+    assert db.get_job(job.id).status == "queued"
+    await _extract_once(scheduler)
+    current = db.get_job(job.id)
+    assert current.status == "failed" and "1시간 동안 기다렸지만" in current.error
+
+
+async def test_caption_wait_unlimited_and_survives_transient_error(scheduler, db, clock, config):
+    from app.transcript import TranscriptError
+    config.subtitle_wait_hours = 0
+    errors = [TranscriptError("일시 오류", kind="transient", retry_after=300)]
+
+    async def extract(url, cfg):
+        if errors and clock() > 1_800_000_000 + 3 * 86400:
+            raise errors.pop()
+        raise TranscriptError("사용 가능한 자막이 아직 없습니다", kind="no_subs", retry_after=60)
+    scheduler.extractor = extract
+    job, _ = scheduler.enqueue("https://youtu.be/abcdefghijk")
+    await _extract_once(scheduler)
+    assert "취소할 때까지" in scheduler.events.get_nowait()
+    clock.advance(3 * 86400 + 60)
+    await _extract_once(scheduler)  # 일시 오류: 1회째로 세고 5분 뒤
+    state = db.get_state(f"extract_retry:{job.id}")
+    assert state["kind"] == "transient" and state["count"] == 1 and state["at"] == clock() + 300
+    clock.advance(300)
+    await _extract_once(scheduler)  # 다시 자막 없음: 알림 없이 1분 간격 대기를 이어간다
+    assert db.get_job(job.id).status == "queued"
+    assert db.get_state(f"extract_retry:{job.id}")["at"] == clock() + 60
+    assert "다시 시도합니다" in scheduler.events.get_nowait() and scheduler.events.qsize() == 0
 
 
 async def test_youtube_login_check_refreshes_firefox_before_alerting(scheduler, db, clock):

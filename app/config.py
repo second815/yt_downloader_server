@@ -45,6 +45,8 @@ class Config:
     chrome_auto_restart: bool = True  # 확장이 응답하지 않으면 작업용 Chrome을 자동 재시작
     login_retry_seconds: int = 900  # 로그인/사람 확인으로 멈추면 이 간격부터 늘려가며 자동 재시도 (0: 끔)
     chrome_profile_dir: Path = field(default_factory=lambda: Path.home() / "Library/Application Support/ytsum-chrome")
+    subtitle_wait_seconds: int = 60  # 자막 없는 영상은 이 간격으로 자막이 생길 때까지 다시 확인
+    subtitle_wait_hours: int = 24  # 자막 대기 최대 시간 (0: 무제한)
     ytdlp_cookies_browser: str | None = "firefox"
     ytdlp_sub_langs: str = "ko.*,en.*,.*-orig"
     ytdlp_extra_args: tuple[str, ...] = ()
@@ -165,6 +167,8 @@ def load_config(env_file: str | os.PathLike | None = None, *, env: dict | None =
         login_retry_seconds=_int(env, "LOGIN_RETRY_SECONDS", 900),
         chrome_profile_dir=Path((env.get("YTSUM_CHROME_PROFILE") or "").strip()
                                 or Path.home() / "Library/Application Support/ytsum-chrome").expanduser(),
+        subtitle_wait_seconds=_int(env, "SUBTITLE_WAIT_SECONDS", 60),
+        subtitle_wait_hours=_int(env, "SUBTITLE_WAIT_HOURS", 24),
         ytdlp_cookies_browser=cookies,
         ytdlp_sub_langs=(env.get("YTDLP_SUB_LANGS") or "").strip() or "ko.*,en.*,.*-orig",
         ytdlp_extra_args=extra_args,
@@ -184,12 +188,14 @@ def load_config(env_file: str | os.PathLike | None = None, *, env: dict | None =
         raise ConfigError("LEASE_SECONDS는 120초 이상이어야 합니다 (heartbeat 주기 30초)")
     if not 1 <= cfg.worker_port <= 65535:
         raise ConfigError("WORKER_PORT는 1~65535 범위여야 합니다")
-    for key in ("min_gap_seconds", "gap_jitter_seconds", "login_retry_seconds"):
+    for key in ("min_gap_seconds", "gap_jitter_seconds", "login_retry_seconds", "subtitle_wait_hours"):
         if getattr(cfg, key) < 0:
             raise ConfigError(f"{key}는 0 이상이어야 합니다")
     for key in ("daily_cap_per_site", "job_timeout_seconds", "rate_limit_cooldown_seconds", "extension_stale_seconds"):
         if getattr(cfg, key) <= 0:
             raise ConfigError(f"{key}는 양수여야 합니다")
+    if cfg.subtitle_wait_seconds < 30:
+        raise ConfigError("SUBTITLE_WAIT_SECONDS는 30초 이상이어야 합니다")
     for site, host in (("chatgpt", "chatgpt.com"), ("claude", "claude.ai")):
         try:
             parsed = urlsplit(cfg.start_url(site))

@@ -21,8 +21,10 @@ log = logging.getLogger(__name__)
 CHROME_RESTART_GAP = 300  # 자동 재시작 후 결과를 기다리는 시간
 CHROME_RESTART_MAX = 2  # 연속 자동 재시작 횟수. 넘으면 Telegram으로 알린다
 LOGIN_RETRY_MAX = 21600
-# 자막 추출 자동 재시도 횟수: 쿠키 회전(2→4→8분), 일시 오류, 라이브 직후(30분 간격, 최대 6시간)
-EXTRACT_RETRY_LIMIT = {"cookies": 3, "transient": 3, "live": 12}
+# 자막 추출 자동 재시도 횟수: 쿠키 회전(2→4→8분), 일시 오류(5→10→20분)
+EXTRACT_RETRY_LIMIT = {"cookies": 3, "transient": 3}
+# 자막이 아직 없는 영상: 횟수 대신 SUBTITLE_WAIT_SECONDS 간격, SUBTITLE_WAIT_HOURS 동안 다시 확인
+SUBTITLE_WAIT_KINDS = {"live", "no_subs"}
 FIREFOX_CHECK_GAP = 600  # Firefox가 꺼졌는지 확인하는 주기
 YOUTUBE_LOGIN_CHECK_GAP = 21600  # Firefox의 YouTube 로그인 점검 주기  # 로그인 자동 재시도 최대 간격
 RESULT_STATUSES = {"handed_off", "ok", "login_required", "challenge", "rate_limited", "input_rejected", "timeout", "error"}
@@ -315,19 +317,42 @@ class Scheduler:
             if not current or current.status != TRANSCRIBING:
                 return
             key = f"extract_retry:{job.id}"
-            count = (self.db.get_state(key) or {}).get("count", 0)
-            if exc.kind and exc.retry_after and count < EXTRACT_RETRY_LIMIT.get(exc.kind, 0):
-                delay = exc.retry_after * (1 if exc.kind == "live" else 2 ** count)
-                self.db.set_state(key, {"count": count + 1, "at": self.clock() + delay, "kind": exc.kind})
-                self.db.update_job(job.id, status=QUEUED, error=f"{exc} ({doctor.duration(delay)} 뒤 자동 재시도)")
-                log.warning("transcript retry %s for %s in %ss: %s", count + 1, job.id, delay, exc)
-                if count == 0:
-                    self._notice(f"#{job.id} 자막: {exc}\n{doctor.duration(delay)} 뒤 자동으로 다시 시도합니다. 다시 보낼 필요 없습니다.")
+            now = self.clock()
+            state = self.db.get_state(key) or {}
+            # 종류가 바뀌면 횟수는 새로 세고, 자막 대기 시작 시각은 처음 자막 없음을 본 때로 유지한다.
+            count = state.get("count", 0) if state.get("kind") == exc.kind else 0
+            waiting = exc.kind in SUBTITLE_WAIT_KINDS
+            wait_since = state.get("wait_since") or (now if waiting else None)
+            wait_limit = self.config.subtitle_wait_hours * 3600
+            if waiting:
+                retry, delay = not wait_limit or now - wait_since < wait_limit, self.config.subtitle_wait_seconds
+            else:
+                retry = bool(exc.kind and exc.retry_after) and count < EXTRACT_RETRY_LIMIT.get(exc.kind, 0)
+                delay = (exc.retry_after or 0) * 2 ** count
+            if retry:
+                noticed = state.get("noticed", [])
+                self.db.set_state(key, {"count": count + 1, "at": now + delay, "kind": exc.kind,
+                                        "wait_since": wait_since, "noticed": sorted({*noticed, exc.kind})})
+                if waiting:
+                    detail = f"{exc} (자막 대기 {count + 1}회째, {doctor.duration(delay)} 뒤 다시 확인)"
+                else:
+                    detail = f"{exc} ({doctor.duration(delay)} 뒤 자동 재시도)"
+                self.db.update_job(job.id, status=QUEUED, error=detail)
+                (log.info if count else log.warning)("transcript retry %s for %s in %ss: %s", count + 1, job.id, delay, exc)
+                if exc.kind not in noticed:
+                    if waiting:
+                        until = f"최대 {doctor.duration(wait_limit)}" if wait_limit else "취소할 때까지"
+                        self._notice(f"#{job.id} 자막: {exc}\n자막이 생길 때까지 {doctor.duration(delay)}마다 다시 확인합니다"
+                                     f"({until}). 다시 보낼 필요 없고, 그만두려면 /cancel {job.id}")
+                    else:
+                        self._notice(f"#{job.id} 자막: {exc}\n{doctor.duration(delay)} 뒤 자동으로 다시 시도합니다. 다시 보낼 필요 없습니다.")
                 if exc.kind == "cookies":
                     await asyncio.to_thread(self.cookie_refresher)
                 return
             self.db.delete_state(key)
             hint = "\nFirefox에서 YouTube에 다시 로그인한 뒤 링크를 다시 보내세요." if exc.kind == "cookies" else ""
+            if waiting:
+                hint = f"\n{doctor.duration(wait_limit)} 동안 기다렸지만 자막이 생기지 않았습니다."
             self.db.update_job(job.id, status=FAILED, error=f"{exc}{hint}", finished_at=self.clock())
             self._error(f"#{job.id} 자막: {exc}")
         except Exception as exc:

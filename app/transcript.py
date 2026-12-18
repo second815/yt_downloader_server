@@ -294,11 +294,13 @@ async def get_transcript(url: str, config: Config) -> Transcript:
                     raise TranscriptError("yt-dlp가 올바른 영상 메타데이터를 반환하지 않았습니다.") from None
                 languages = subtitle_languages(info, config.ytdlp_sub_langs)
                 if not languages:
+                    # 업로드 직후·라이브 직후에는 YouTube가 자동자막을 아직 만들지 않았을 수 있다.
+                    # scheduler가 SUBTITLE_WAIT_SECONDS 간격으로 자막이 생길 때까지 다시 확인한다.
                     if info.get("live_status") in ("is_live", "is_upcoming", "post_live"):
-                        # 라이브 중이거나 끝난 직후에는 YouTube가 자막을 아직 만들지 않았다.
                         raise TranscriptError("라이브 방송 중이거나 끝난 직후라 YouTube 자막이 아직 없습니다.",
-                                              kind="live", retry_after=1800)
-                    raise TranscriptError("사용 가능한 자막이 없습니다 (수동·자동 자막 모두 없음).")
+                                              kind="live", retry_after=60)
+                    raise TranscriptError("사용 가능한 자막이 아직 없습니다 (수동·자동 자막 모두 없음).",
+                                          kind="no_subs", retry_after=60)
                 metadata = Path(work) / "metadata.json"
                 metadata.write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")
                 for lang in languages[:3]:
